@@ -71,7 +71,7 @@ jobs:
           ./pluginval.exe --strictness-level 5 --validate-in-process --validate "build/LevelUp_artefacts/Release/VST3/Level Up.vst3"
       - name: Make the installer
         run: |
-          ISCC=$(ls "/c/Program Files (x86)"/Inno\ Setup*/ISCC.exe "/c/Program Files"/Inno\ Setup*/ISCC.exe 2>/dev/null | tail -1)
+          ISCC=$(ls "/c/Program Files (x86)"/Inno\ Setup*/ISCC.exe "/c/Program Files"/Inno\ Setup*/ISCC.exe 2>/dev/null | tail -1 || true)
           "$ISCC" "-DVersion=1.0.${{ github.run_number }}" windows-installer.iss
       - uses: actions/upload-artifact@v4
         with:
