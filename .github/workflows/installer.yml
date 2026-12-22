@@ -1,0 +1,45 @@
+name: Mac installer
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the leveling engine
+        run: clang++ -std=c++17 -O2 tests/dsp_test.cpp -o dsp_test && ./dsp_test
+      - name: Get JUCE
+        run: |
+          git init -q JUCE
+          git -C JUCE fetch -q --depth 1 https://github.com/juce-framework/JUCE 2c30378c68f3a28774cb91b27bd2321992767d96
+          git -C JUCE checkout -q FETCH_HEAD
+      - name: Build (Apple silicon and Intel)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCOPY_AFTER_BUILD=FALSE
+          cmake --build build --config Release -j 3
+      - name: Sign and validate the plugin
+        run: |
+          VST="build/LevelUp_artefacts/Release/VST3/Level Up.vst3"
+          codesign --force --deep -s - "$VST"
+          lipo -archs "$VST/Contents/MacOS/Level Up"
+          curl -fsSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --validate-in-process --validate "$VST"
+      - name: Make the installer
+        run: |
+          mkdir stage
+          ditto "build/LevelUp_artefacts/Release/VST3/Level Up.vst3" "stage/Level Up.vst3"
+          pkgbuild --analyze --root stage components.plist
+          plutil -replace 0.BundleIsRelocatable -bool NO components.plist
+          pkgbuild --root stage --component-plist components.plist --identifier com.jemsii.levelup \
+            --version 1.0.${{ github.run_number }} --install-location /Library/Audio/Plug-Ins/VST3 Level-Up-Installer.pkg
+      - name: Publish the download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" Level-Up-Installer.pkg --target "$GITHUB_SHA" \
+            --title "Level Up 1.0.${{ github.run_number }}" --notes "Mac installer (Apple silicon and Intel). Installs the VST3."
