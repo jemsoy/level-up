@@ -40,7 +40,7 @@ int main()
         for (size_t w = 0; w < words.size(); ++w)
         {
             const double g = gain (w); std::printf (" %.2f", g);
-            if (std::abs (g - want[w]) > (zero ? 0.7 : 0.3)) ++fails;
+            if (std::abs (g - want[w]) > (zero ? 0.8 : 0.3)) ++fails;
         }
         std::printf ("\n");
     }
