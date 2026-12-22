@@ -15,6 +15,7 @@ public:
 
     LevelUp()
         : AudioProcessor (BusesProperties().withInput ("Input", AudioChannelSet::stereo(), true)
+                                           .withInput ("Music Sidechain", AudioChannelSet::stereo(), false)
                                            .withOutput ("Output", AudioChannelSet::stereo(), true)),
           state (*this, nullptr, "LevelUp", layout())
     {}
@@ -36,18 +37,28 @@ public:
         add ("release", "Release", { 10.0f, 500.0f, 1.0f, 0.5f }, 40.0f, ms);
         p.add (std::make_unique<AudioParameterBool> (ParameterID { "protect", 1 }, "Breath Protection", true));
         p.add (std::make_unique<AudioParameterBool> (ParameterID { "zero", 1 }, "Zero Delay", false));
+        auto db = [] (float v, int) { return String (v, 1) + " dB"; };
+        auto target = [] (float v, int) { return v <= Leveler::autoTarget ? String ("Auto") : String (roundToInt (v)) + " dB"; };
+        auto percent = [] (float v, int) { return String (roundToInt (v)) + " %"; };
+        add ("target", "Target", { -37.0f, -6.0f, 1.0f }, -37.0f, target);
+        add ("maxcut", "Max Cut", { 0.0f, 24.0f, 0.5f }, 24.0f, db);
+        add ("maxboost", "Max Boost", { 0.0f, 12.0f, 0.5f }, 6.0f, db);
+        add ("sensitivity", "Vocal Sensitivity", { -60.0f, -20.0f, 1.0f }, -40.0f, db);
+        add ("music", "Music Follow", { 0.0f, 100.0f, 1.0f }, 0.0f, percent);
         return p;
     }
 
     bool isBusesLayoutSupported (const BusesLayout& l) const override
     {
         const auto in = l.getMainInputChannelSet();
-        return in == l.getMainOutputChannelSet() && (in == AudioChannelSet::mono() || in == AudioChannelSet::stereo());
+        const auto side = l.getChannelSet (true, 1);
+        return in == l.getMainOutputChannelSet() && (in == AudioChannelSet::mono() || in == AudioChannelSet::stereo())
+               && (side.isDisabled() || side == AudioChannelSet::mono() || side == AudioChannelSet::stereo());
     }
 
     void prepareToPlay (double sr, int) override
     {
-        engine.prepare (sr, getTotalNumInputChannels());
+        engine.prepare (sr, getMainBusNumInputChannels());
         handleAsyncUpdate();
     }
     void releaseResources() override {}
@@ -62,6 +73,11 @@ public:
         s.release = value ("release");
         s.protect = value ("protect") > 0.5f;
         s.zero = value ("zero") > 0.5f;
+        s.target = value ("target");
+        s.maxCut = value ("maxcut");
+        s.maxBoost = value ("maxboost");
+        s.sensitivity = value ("sensitivity");
+        s.music = value ("music") * 0.01f;
         run (buffer, s);
     }
 
@@ -112,13 +128,20 @@ private:
         if ((s.zero ? 0 : engine.latency) != getLatencySamples()) triggerAsyncUpdate();
         ScopedNoDenormals noDenormals;
         if (buffer.getNumChannels() < engine.channels) return;
+        const auto* sideBus = getBus (true, 1);
+        const int sideChannels = sideBus != nullptr && sideBus->isEnabled() ? sideBus->getNumberOfChannels() : 0;
+        const int sideStart = sideChannels > 0 ? getChannelIndexInProcessBlockBuffer (true, 1, 0) : 0;
+        const float* side[2] {};
+        for (int c = 0; c < sideChannels && sideStart + c < buffer.getNumChannels(); ++c)
+            side[c] = buffer.getReadPointer (sideStart + c);
+        const int usable = side[0] == nullptr ? 0 : side[1] == nullptr ? 1 : 2;
         engine.process (buffer.getArrayOfWritePointers(), buffer.getNumSamples(), s, [this] (Leveler::Frame f)
         {
             const int n = written.load();
             peaks[n % scope] = f.inPeak;
             gains[n % scope] = f.gainDb;
             written = n + 1;
-        });
+        }, side, usable);
     }
 };
 
@@ -200,15 +223,15 @@ public:
         title = ImageCache::getFromMemory (BinaryData::title_png, BinaryData::title_pngSize);
         grain = ImageCache::getFromMemory (BinaryData::grain_png, BinaryData::grain_pngSize);
 
-        const char* ids[] = { "reduction", "expansion", "attack", "release" };
-        for (int i = 0; i < 4; ++i)
+        const char* ids[] = { "reduction", "expansion", "attack", "release", "target", "maxcut", "maxboost", "sensitivity", "music" };
+        for (int i = 0; i < 9; ++i)
         {
             auto& s = knobs[i];
             s.setName (ids[i]);
             s.setLookAndFeel (&look);
             s.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
             s.setTextBoxStyle (Slider::NoTextBox, true, 0, 0);
-            s.setPopupDisplayEnabled (i > 1, false, this);
+            s.setPopupDisplayEnabled (i == 2 || i == 3, false, this);
             addAndMakeVisible (s);
             links[i] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.state, ids[i], s);
             s.setDoubleClickReturnValue (true, proc.state.getParameter (ids[i])->convertFrom0to1 (proc.state.getParameter (ids[i])->getDefaultValue()));
@@ -222,7 +245,7 @@ public:
         zeroDelay.onStateChange = [this] { zeroDelay.setButtonText (zeroDelay.getToggleState() ? "ZERO DELAY ON" : "ZERO DELAY OFF"); };
         zeroLink = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.state, "zero", zeroDelay);
         zeroDelay.onStateChange();
-        setSize (660, 640);
+        setSize (660, 736);
         startTimerHz (30);
     }
 
@@ -234,6 +257,7 @@ public:
         knobs[1].setBounds (442, 342, 156, 156);
         knobs[2].setBounds (254, 432, 62, 62);
         knobs[3].setBounds (344, 432, 62, 62);
+        for (int i = 4; i < 9; ++i) knobs[i].setBounds (40 + (i - 4) * 132, 653, 52, 52);
         condom.setBounds (492, 242, 142, 66);
         zeroDelay.setBounds (20, 264, 104, 28);
     }
@@ -271,6 +295,18 @@ public:
         label ("Tighter", pink, 402);                 label ("Off", blue.brighter (0.3f), 546);
 
         paintMeters (g, { 18, 542, 624, 88 });
+        g.setColour (Colour (0xcc140a1c));
+        g.fillRoundedRectangle (18, 636, 624, 92, 6);
+        const char* names[] = { "TARGET", "MAX CUT", "MAX BOOST", "VOCAL SENSITIVITY", "MUSIC FOLLOW" };
+        g.setColour (Colours::white);
+        for (int i = 0; i < 5; ++i)
+        {
+            const int x = 66 + i * 132;
+            g.setFont (FontOptions (10.0f));
+            g.drawText (names[i], x - 48, 640, 96, 12, Justification::centred);
+            g.setFont (FontOptions (11.0f, Font::bold));
+            g.drawText (knobs[i + 4].getTextFromValue (knobs[i + 4].getValue()), x - 48, 710, 96, 14, Justification::centred);
+        }
         g.setTiledImageFill (grain, 0, 0, 0.12f);
         g.fillAll();
     }
@@ -363,10 +399,10 @@ private:
 
     LevelUp& proc;
     Knobs look;
-    Slider knobs[4];
+    Slider knobs[9];
     Condom condom;
     TextButton zeroDelay;
-    std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> links[4];
+    std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> links[9];
     std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> condomLink, zeroLink;
     Image background, title, grain;
     int seen = 0;

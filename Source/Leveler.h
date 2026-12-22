@@ -11,9 +11,10 @@ struct Leveler
     static constexpr int latencyFrames = 150;  // 10 ms each
     static constexpr int gapFrames = 8, padFrames = 3, history = 32;
     static constexpr int maxWord = latencyFrames - padFrames - 2;
-    static constexpr float thresholdDb = -40.0f, maxBoost = 6.0f;
+    static constexpr float autoTarget = -36.5f; // targets below this mean "use the typical word level"
 
-    struct Settings { float down = 3, up = 3, attack = 1, release = 40; bool protect = true, zero = false; }; // down/up 7 = off
+    struct Settings { float down = 3, up = 3, attack = 1, release = 40; bool protect = true, zero = false;
+                      float sensitivity = -40, maxCut = 24, maxBoost = 6, target = -37, music = 0; }; // music: 0 to 1 // down/up 7 = off
     struct Frame { float inPeak = 0, gainDb = 0; };
 
     double sr = 48000;
@@ -42,14 +43,17 @@ struct Leveler
         std::fill (energy.begin(), energy.end(), 0.0);
         std::fill (std::begin (gains), std::end (gains), 0.0f);
         std::fill (std::begin (peaks), std::end (peaks), 0.0f);
+        std::fill (std::begin (lifts), std::end (lifts), 0.0f);
         levels.clear();
+        musicPower = 0; musicNow = musicUsual = 0; musicHeard = false; lift = 0;
         pos = 0; inFrame = 0; frame = 0; wordStart = -1; lastVoiced = 0; voiced = 0;
         power = 0; inPeak = 0; now = 0; liveDb = 0; voice = false; zero = false;
     }
 
     // Processes in place. onFrame is called once for every 10 ms that is heard.
     template <typename OnFrame>
-    void process (float* const* data, int numSamples, const Settings& s, OnFrame&& onFrame)
+    void process (float* const* data, int numSamples, const Settings& s, OnFrame&& onFrame,
+                  const float* const* side = nullptr, int sideChannels = 0)
     {
         if (s.zero != zero) // switching modes: forget the word in progress
         {
@@ -84,6 +88,8 @@ struct Leveler
                 delay[(size_t) c][(size_t) pos] = in;
             }
             mono[(size_t) pos] = sum;
+            for (int c = 0; c < sideChannels; ++c)
+                musicPower += (double) side[c][i] * side[c][i] / sideChannels;
             if (++pos == latency) pos = 0;
 
             if (++inFrame == size)
@@ -101,7 +107,10 @@ private:
     std::vector<std::vector<float>> delay;
     std::vector<float> mono, work, levels, sorted;
     std::vector<double> energy;
-    float gains[ring] {}, peaks[ring] {};
+    float gains[ring] {}, peaks[ring] {}, lifts[ring] {};
+    double musicPower = 0;
+    float musicNow = 0, musicUsual = 0, lift = 0;
+    bool musicHeard = false;
     int pos = 0, inFrame = 0, step = 6, voiced = 0;
     long long frame = 0, wordStart = -1, lastVoiced = 0;
     double power = 0;
@@ -116,7 +125,8 @@ private:
         gains[frame % ring] = 0;
         inPeak = 0;
         inFrame = 0;
-        const bool loud = p >= std::pow (10.0, thresholdDb / 10.0);
+        const bool loud = p >= std::pow (10.0, s.sensitivity / 10.0);
+        followMusic (s);
 
         if (loud)
         {
@@ -145,13 +155,6 @@ private:
         return sorted[sorted.size() / 2];
     }
 
-    static float gainFor (float d, const Settings& s, bool breath)
-    {
-        if (d > s.down && s.down < 7) return s.down - d;
-        if (d < -s.up && s.up < 7 && ! breath && ! (s.protect && d < -18)) return std::min (-s.up - d, maxBoost);
-        return 0;
-    }
-
     // zero delay: judge the word from what has been heard of it so far
     void follow (const Settings& s)
     {
@@ -160,9 +163,38 @@ private:
         if (s.protect && ! voice && voiced >= 8 && voiced % 4 == 0 && frame - wordStart < maxWord)
             voice = pitched (wordStart, lastVoiced + 1);
         const float db = (float) (10.0 * std::log10 (power / voiced));
-        float g = gainFor (db - typicalWith (db), s, s.protect && ! voice);
+        float g = gainForWord (db, s, s.protect && ! voice, lift);
         if (voiced < 8) g = std::min (g, 0.0f);
         liveDb = g;
+    }
+
+    // lifts the vocal when the backing track is louder than it usually is, and lowers it when quieter
+    void followMusic (const Settings& s)
+    {
+        const double p = musicPower / size;
+        musicPower = 0;
+        if (p > 1.0e-6) // -60 dB: silence in the backing track is ignored
+        {
+            const float db = (float) (10.0 * std::log10 (p));
+            if (! musicHeard) { musicHeard = true; musicNow = musicUsual = db; }
+            musicNow += (db - musicNow) * 0.02f;       // about half a second
+            musicUsual += (db - musicUsual) * 0.0005f;  // about 20 seconds
+        }
+        lift = musicHeard ? s.music * std::clamp (musicNow - musicUsual, -6.0f, 6.0f) : 0.0f;
+        lifts[frame % ring] = lift;
+    }
+
+    float gainForWord (float db, const Settings& s, bool breath, float musicLift)
+    {
+        const float typical = typicalWith (db);
+        const float aim = s.target > autoTarget ? s.target : typical;
+        const float d = db - aim;
+        const bool noBoost = breath || (s.protect && db - typical < -18);
+        float g = 0;
+        if (d > s.down && s.down < 7) g = s.down - d;
+        else if (d < -s.up && s.up < 7 && ! noBoost) g = -s.up - d;
+        g += noBoost ? std::min (0.0f, musicLift) : musicLift;
+        return std::clamp (g, -s.maxCut, s.maxBoost);
     }
 
     void finishWord (const Settings& s)
@@ -176,10 +208,11 @@ private:
             if ((int) levels.size() == history) levels.erase (levels.begin());
             levels.push_back (db);
         }
-        const float g = gainFor (db - typicalWith (db), s, breath);
-
         const long long from = std::max (0LL, wordStart - padFrames);
         const long long to = std::min (frame, end + padFrames);
+        float musicLift = 0;
+        for (long long f = from; f < to; ++f) musicLift += lifts[f % ring];
+        const float g = gainForWord (db, s, breath, musicLift / (float) std::max (1LL, to - from));
         if (! zero)
             for (long long f = from; f < to; ++f) gains[f % ring] = g;
         liveDb = 0;
