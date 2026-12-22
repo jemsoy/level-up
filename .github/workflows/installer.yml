@@ -1,4 +1,4 @@
-name: Mac installer
+name: Installers
 on:
   push:
     branches: [main]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: write
 jobs:
-  build:
+  mac:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -37,9 +37,59 @@ jobs:
           plutil -replace 0.BundleIsRelocatable -bool NO components.plist
           pkgbuild --root stage --component-plist components.plist --identifier com.jemsii.levelup \
             --version 1.0.${{ github.run_number }} --install-location /Library/Audio/Plug-Ins/VST3 Level-Up-Installer.pkg
-      - name: Publish the download
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: Level-Up-Installer.pkg
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get JUCE
+        run: |
+          git init -q JUCE
+          git -C JUCE fetch -q --depth 1 https://github.com/juce-framework/JUCE 2c30378c68f3a28774cb91b27bd2321992767d96
+          git -C JUCE checkout -q FETCH_HEAD
+      - name: Build
+        run: |
+          cmake -B build -A x64 -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCOPY_AFTER_BUILD=FALSE
+          cmake --build build --config Release --parallel
+      - name: Test the leveling engine
+        run: |
+          printf 'cmake_minimum_required(VERSION 3.22)\nproject(t CXX)\nset(CMAKE_CXX_STANDARD 17)\nadd_executable(dsp_test dsp_test.cpp)\ntarget_compile_definitions(dsp_test PRIVATE _USE_MATH_DEFINES)\n' > tests/CMakeLists.txt
+          cmake -S tests -B testbuild -A x64
+          cmake --build testbuild --config Release
+          ./testbuild/Release/dsp_test.exe
+      - name: Validate the plugin
+        run: |
+          curl -fsSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip
+          unzip -q pluginval.zip
+          ./pluginval.exe --strictness-level 5 --validate-in-process --validate "build/LevelUp_artefacts/Release/VST3/Level Up.vst3"
+      - name: Make the installer
+        run: |
+          choco install innosetup -y --no-progress
+          ISCC=$(ls "/c/Program Files (x86)"/Inno\ Setup*/ISCC.exe "/c/Program Files"/Inno\ Setup*/ISCC.exe 2>/dev/null | tail -1)
+          "$ISCC" "-DVersion=1.0.${{ github.run_number }}" windows-installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Level-Up-Setup.exe
+
+  release:
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish the downloads
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v1.0.${{ github.run_number }}" Level-Up-Installer.pkg --target "$GITHUB_SHA" \
-            --title "Level Up 1.0.${{ github.run_number }}" --notes "Mac installer (Apple silicon and Intel). Installs the VST3."
+          gh release create "v1.0.${{ github.run_number }}" Level-Up-Installer.pkg Level-Up-Setup.exe \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Level Up 1.0.${{ github.run_number }}" \
+            --notes "Mac: Level-Up-Installer.pkg (Apple silicon and Intel). Windows: Level-Up-Setup.exe (64-bit). Both install the VST3."
