@@ -6,6 +6,7 @@ int main()
     int fails = 0;
     for (double sr : { 44100.0, 48000.0, 96000.0 })
     for (bool protect : { true, false })
+    for (bool zero : { false, true })
     {
         // 0.3 s words with 0.2 s gaps: normal, loud (+9), quiet (-9), quiet noise, 4 s held note
         std::vector<float> in; std::vector<std::pair<size_t, size_t>> words;
@@ -21,7 +22,8 @@ int main()
         in.insert (in.end(), (size_t) (2 * sr), 0.0f);
 
         Leveler l; l.prepare (sr, 1);
-        Leveler::Settings st; st.protect = protect;
+        Leveler::Settings st; st.protect = protect; st.zero = zero;
+        const size_t shift = zero ? 0 : (size_t) l.latency;
         std::vector<float> out = in;
         for (size_t p = 0; p < out.size(); p += 313)
         {
@@ -30,15 +32,15 @@ int main()
         }
         auto gain = [&] (size_t w) {
             double a = 0, b = 0; auto [s, n] = words[w];
-            for (size_t i = s + n / 4; i < s + 3 * n / 4; ++i) { a += in[i] * in[i]; b += out[i + l.latency] * out[i + l.latency]; }
+            for (size_t i = s + n / 4; i < s + 3 * n / 4; ++i) { a += in[i] * in[i]; b += out[i + shift] * out[i + shift]; }
             return 10 * std::log10 (b / a);
         };
         const double want[] = { 0, 0, 0, 0, 0, -6, 6, protect ? 0.0 : 6.0, 0, 0 };
-        std::printf ("%.0f protect=%d:", sr, protect);
+        std::printf ("%.0f protect=%d zero=%d:", sr, protect, zero);
         for (size_t w = 0; w < words.size(); ++w)
         {
             const double g = gain (w); std::printf (" %.2f", g);
-            if (std::abs (g - want[w]) > 0.3) ++fails;
+            if (std::abs (g - want[w]) > (zero ? 0.7 : 0.3)) ++fails;
         }
         std::printf ("\n");
     }

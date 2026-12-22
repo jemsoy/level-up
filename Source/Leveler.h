@@ -1,5 +1,6 @@
 // Live version of the extension's word leveler. Plain C++, no JUCE.
-// Audio is delayed by 1.5 s so that each word is measured before it is heard.
+// Normally audio is delayed by 1.5 s so that each word is measured before it is heard.
+// Zero delay mode has no latency and adjusts each word while it is being heard.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -12,7 +13,7 @@ struct Leveler
     static constexpr int maxWord = latencyFrames - padFrames - 2;
     static constexpr float thresholdDb = -40.0f, maxBoost = 6.0f;
 
-    struct Settings { float down = 3, up = 3, attack = 1, release = 40; bool protect = true; }; // down/up 7 = off
+    struct Settings { float down = 3, up = 3, attack = 1, release = 40; bool protect = true, zero = false; }; // down/up 7 = off
     struct Frame { float inPeak = 0, gainDb = 0; };
 
     double sr = 48000;
@@ -43,22 +44,32 @@ struct Leveler
         std::fill (std::begin (peaks), std::end (peaks), 0.0f);
         levels.clear();
         pos = 0; inFrame = 0; frame = 0; wordStart = -1; lastVoiced = 0; voiced = 0;
-        power = 0; inPeak = outPeak = 0; now = 0;
+        power = 0; inPeak = 0; now = 0; liveDb = 0; voice = false; zero = false;
     }
 
     // Processes in place. onFrame is called once for every 10 ms that is heard.
     template <typename OnFrame>
     void process (float* const* data, int numSamples, const Settings& s, OnFrame&& onFrame)
     {
-        const float rise = (float) std::exp (-1000.0 / (sr * std::max (0.1f, s.attack)));
-        const float fall = (float) std::exp (-1000.0 / (sr * std::max (0.1f, s.release)));
+        if (s.zero != zero) // switching modes: forget the word in progress
+        {
+            zero = s.zero;
+            wordStart = -1;
+            liveDb = 0;
+            std::fill (std::begin (gains), std::end (gains), 0.0f);
+        }
+        // without look-ahead the gain moves while you listen, so very fast changes would click
+        const float shortest = zero ? 15.0f : 0.1f;
+        const float rise = (float) std::exp (-1000.0 / (sr * std::max (shortest, s.attack)));
+        const float fall = (float) std::exp (-1000.0 / (sr * std::max (shortest, s.release)));
 
         for (int i = 0; i < numSamples; ++i)
         {
             // the sample leaving the delay line, and its gain
             const long long heard = frame * size + inFrame - latency;
             float target = 0;
-            if (heard >= 0) target = gains[(heard / size) % ring];
+            if (zero) target = liveDb;
+            else if (heard >= 0) target = gains[(heard / size) % ring];
             now = target + (now - target) * (std::abs (target) > std::abs (now) ? rise : fall);
             const float g = std::pow (10.0f, now / 20.0f);
 
@@ -69,7 +80,7 @@ struct Leveler
                 sum += in;
                 energy[(size_t) c] += (double) in * in;
                 inPeak = std::max (inPeak, std::abs (in));
-                data[c][i] = delay[(size_t) c][(size_t) pos] * g;
+                data[c][i] = (zero ? in : delay[(size_t) c][(size_t) pos]) * g;
                 delay[(size_t) c][(size_t) pos] = in;
             }
             mono[(size_t) pos] = sum;
@@ -79,7 +90,8 @@ struct Leveler
             {
                 finishFrame (s);
                 const long long h = frame - latencyFrames - 1;
-                if (h >= 0) onFrame (Frame { peaks[h % ring], gains[h % ring] });
+                if (zero) onFrame (Frame { peaks[(frame - 1) % ring], now });
+                else if (h >= 0) onFrame (Frame { peaks[h % ring], gains[h % ring] });
             }
         }
     }
@@ -93,7 +105,8 @@ private:
     int pos = 0, inFrame = 0, step = 6, voiced = 0;
     long long frame = 0, wordStart = -1, lastVoiced = 0;
     double power = 0;
-    float inPeak = 0, outPeak = 0, now = 0;
+    float inPeak = 0, now = 0, liveDb = 0;
+    bool zero = false, voice = false;
 
     void finishFrame (const Settings& s)
     {
@@ -107,7 +120,7 @@ private:
 
         if (loud)
         {
-            if (wordStart < 0) { wordStart = frame; power = 0; voiced = 0; }
+            if (wordStart < 0) { wordStart = frame; power = 0; voiced = 0; voice = false; }
             lastVoiced = frame;
             power += p;
             ++voiced;
@@ -117,38 +130,59 @@ private:
         if (wordStart >= 0)
         {
             const bool ended = frame - 1 - lastVoiced >= gapFrames;
-            if (ended || frame - wordStart >= maxWord)
+            if (ended || (! zero && frame - wordStart >= maxWord))
                 finishWord (s);
+            else if (zero)
+                follow (s);
         }
+    }
+
+    float typicalWith (float fallback)
+    {
+        if (levels.empty()) return fallback;
+        sorted.assign (levels.begin(), levels.end());
+        std::sort (sorted.begin(), sorted.end());
+        return sorted[sorted.size() / 2];
+    }
+
+    static float gainFor (float d, const Settings& s, bool breath)
+    {
+        if (d > s.down && s.down < 7) return s.down - d;
+        if (d < -s.up && s.up < 7 && ! breath && ! (s.protect && d < -18)) return std::min (-s.up - d, maxBoost);
+        return 0;
+    }
+
+    // zero delay: judge the word from what has been heard of it so far
+    void follow (const Settings& s)
+    {
+        if (voiced < 3) return;
+        // nothing is boosted until it has shown a pitch
+        if (s.protect && ! voice && voiced >= 8 && voiced % 4 == 0 && frame - wordStart < maxWord)
+            voice = pitched (wordStart, lastVoiced + 1);
+        const float db = (float) (10.0 * std::log10 (power / voiced));
+        float g = gainFor (db - typicalWith (db), s, s.protect && ! voice);
+        if (voiced < 8) g = std::min (g, 0.0f);
+        liveDb = g;
     }
 
     void finishWord (const Settings& s)
     {
         const long long end = lastVoiced + 1;
         const float db = (float) (10.0 * std::log10 (power / voiced));
-        const bool breath = s.protect && ! pitched (wordStart, end);
+        const bool breath = s.protect && ! (zero && voice) && ! pitched (wordStart, end);
 
         if (! breath)
         {
             if ((int) levels.size() == history) levels.erase (levels.begin());
             levels.push_back (db);
         }
-        float typical = db;
-        if (! levels.empty())
-        {
-            sorted.assign (levels.begin(), levels.end());
-            std::sort (sorted.begin(), sorted.end());
-            typical = sorted[sorted.size() / 2];
-        }
-
-        const float d = db - typical;
-        float g = 0;
-        if (d > s.down && s.down < 7) g = s.down - d;
-        else if (d < -s.up && s.up < 7 && ! breath && ! (s.protect && d < -18)) g = std::min (-s.up - d, maxBoost);
+        const float g = gainFor (db - typicalWith (db), s, breath);
 
         const long long from = std::max (0LL, wordStart - padFrames);
         const long long to = std::min (frame, end + padFrames);
-        for (long long f = from; f < to; ++f) gains[f % ring] = g;
+        if (! zero)
+            for (long long f = from; f < to; ++f) gains[f % ring] = g;
+        liveDb = 0;
         wordStart = -1;
     }
 

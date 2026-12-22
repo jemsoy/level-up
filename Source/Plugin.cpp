@@ -8,7 +8,7 @@ using namespace juce;
 static const Colour pink (0xffff2e93), blue (0xff3d9bff), orange (0xffff9a0a), ink (0xff1f0f35), lilac (0xffd9ccf2);
 
 //==============================================================================
-class LevelUp : public AudioProcessor
+class LevelUp : public AudioProcessor, private AsyncUpdater
 {
 public:
     static constexpr int scope = 600; // 6 s of 10 ms frames for the display
@@ -35,6 +35,7 @@ public:
         add ("attack", "Attack", { 1.0f, 200.0f, 1.0f, 0.4f }, 1.0f, ms);
         add ("release", "Release", { 10.0f, 500.0f, 1.0f, 0.5f }, 40.0f, ms);
         p.add (std::make_unique<AudioParameterBool> (ParameterID { "protect", 1 }, "Breath Protection", true));
+        p.add (std::make_unique<AudioParameterBool> (ParameterID { "zero", 1 }, "Zero Delay", false));
         return p;
     }
 
@@ -47,7 +48,7 @@ public:
     void prepareToPlay (double sr, int) override
     {
         engine.prepare (sr, getTotalNumInputChannels());
-        setLatencySamples (engine.latency);
+        handleAsyncUpdate();
     }
     void releaseResources() override {}
     void reset() override { engine.reset(); }
@@ -60,6 +61,7 @@ public:
         s.attack = value ("attack");
         s.release = value ("release");
         s.protect = value ("protect") > 0.5f;
+        s.zero = value ("zero") > 0.5f;
         run (buffer, s);
     }
 
@@ -68,6 +70,7 @@ public:
     {
         Leveler::Settings s;
         s.down = s.up = 7;
+        s.zero = value ("zero") > 0.5f;
         run (buffer, s);
     }
 
@@ -101,8 +104,12 @@ private:
     Leveler engine;
     float value (const char* id) const { return state.getRawParameterValue (id)->load(); }
 
+    void handleAsyncUpdate() override { setLatencySamples (value ("zero") > 0.5f ? 0 : engine.latency); }
+
     void run (AudioBuffer<float>& buffer, const Leveler::Settings& s)
     {
+        // the host is told about a change of delay from the message thread
+        if ((s.zero ? 0 : engine.latency) != getLatencySamples()) triggerAsyncUpdate();
         ScopedNoDenormals noDenormals;
         if (buffer.getNumChannels() < engine.channels) return;
         engine.process (buffer.getArrayOfWritePointers(), buffer.getNumSamples(), s, [this] (Leveler::Frame f)
@@ -208,6 +215,13 @@ public:
         }
         addAndMakeVisible (condom);
         condomLink = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.state, "protect", condom);
+        addAndMakeVisible (zeroDelay);
+        zeroDelay.setClickingTogglesState (true);
+        zeroDelay.setColour (TextButton::buttonColourId, ink);
+        zeroDelay.setColour (TextButton::buttonOnColourId, pink);
+        zeroDelay.onStateChange = [this] { zeroDelay.setButtonText (zeroDelay.getToggleState() ? "ZERO DELAY ON" : "ZERO DELAY OFF"); };
+        zeroLink = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.state, "zero", zeroDelay);
+        zeroDelay.onStateChange();
         setSize (660, 640);
         startTimerHz (30);
     }
@@ -221,6 +235,7 @@ public:
         knobs[2].setBounds (254, 432, 62, 62);
         knobs[3].setBounds (344, 432, 62, 62);
         condom.setBounds (492, 242, 142, 66);
+        zeroDelay.setBounds (20, 264, 104, 28);
     }
 
     void paint (Graphics& g) override
@@ -350,8 +365,9 @@ private:
     Knobs look;
     Slider knobs[4];
     Condom condom;
+    TextButton zeroDelay;
     std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> links[4];
-    std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> condomLink;
+    std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> condomLink, zeroLink;
     Image background, title, grain;
     int seen = 0;
     float level = 0, shown = 0, spin = 0;
